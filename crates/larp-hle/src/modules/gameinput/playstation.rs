@@ -229,55 +229,6 @@ fn zone_effect(mode: u8, force: u8, frequency: u8) -> Trigger {
     effect
 }
 
-fn param_to_zone(pos: f32) -> usize {
-    (pos.clamp(0.0, 1.0) * 9.0).round() as usize
-}
-
-fn param_to_strength(val: f32) -> u8 {
-    if val <= 0.0 {
-        0
-    } else {
-        (val.clamp(0.0, 1.0) * 7.0).round() as u8 + 1
-    }
-}
-
-/// Encodes a range-based feedback/weapon/vibration effect using `start..=end`.
-fn range_effect(mode: u8, start_pos: f32, end_pos: f32, strength: f32, frequency: u8) -> Trigger {
-    let start = param_to_zone(start_pos);
-    let end = param_to_zone(end_pos).max(start);
-    let force = param_to_strength(strength);
-    if force == 0 {
-        return if mode == 0x26 {
-            zone_effect(0x26, 0, frequency)
-        } else {
-            effect_off()
-        };
-    }
-    let mut strengths = [0u8; 10];
-    for s in &mut strengths[start..=end] {
-        *s = force;
-    }
-    encode_multi_position(mode, strengths, frequency)
-}
-
-/// Encodes a linear slope across `start_pos..=end_pos` into 10-zone `0x21`.
-fn slope_effect(start_pos: f32, end_pos: f32, strength: f32) -> Trigger {
-    let start = param_to_zone(start_pos);
-    let end = param_to_zone(end_pos).max(start);
-    let peak = param_to_strength(strength);
-    if peak == 0 {
-        return effect_off();
-    }
-    let span = (end - start).max(1) as f32;
-    let mut strengths = [0u8; 10];
-    for (idx, z) in (start..=end).enumerate() {
-        let t = idx as f32 / span;
-        let val = (1.0 + t * f32::from(peak - 1)).round() as u8;
-        strengths[z] = val.clamp(1, 8);
-    }
-    encode_multi_position(0x21, strengths, 0)
-}
-
 static HOOKED: std::sync::Mutex<Triggers> = std::sync::Mutex::new(Triggers {
     left: [0; 11],
     right: [0; 11],
@@ -302,11 +253,19 @@ pub(super) fn triggers() -> Triggers {
         Some("3") => return title_demo_effect(),
         _ => {}
     }
-    let built = lock_triggers(&HOOKED);
-    if built != Triggers::default() {
-        return built;
+    per_trigger(lock_triggers(&HOOKED), lock_triggers(&LEVELS))
+}
+
+/// Each trigger's effect: the title's own (from the hook) when it has one on
+/// that trigger, else the level `SetRumble` carries for it. The title keeps
+/// an effect until it changes or releases it, so an effect on one trigger
+/// must not hide the other trigger's level.
+fn per_trigger(built: Triggers, levels: Triggers) -> Triggers {
+    let pick = |own: Trigger, level: Trigger| if own[0] != 0 { own } else { level };
+    Triggers {
+        left: pick(built.left, levels.left),
+        right: pick(built.right, levels.right),
     }
-    lock_triggers(&LEVELS)
 }
 
 /// Resolves the hardware report triggers from the previous sent state and the
@@ -348,54 +307,16 @@ fn vibration(level: f32) -> Trigger {
     }
     let clamped = level.clamp(0.0, 1.0);
     let force = (clamped * 7.0).round() as u8;
+    // Never send all zones active with force 0: the DualSense latches that as
+    // resistance level 1, i.e. a trigger that stays stiff.
+    if force == 0 {
+        return [0u8; 11];
+    }
     if std::env::var("DARNER_DS_TRIGGER_RUMBLE").as_deref() == Ok("wall") {
         zone_effect(0x21, force, 0)
     } else {
         let freq = (28.0 + clamped * 52.0).round() as u8;
         zone_effect(0x26, force, freq)
-    }
-}
-
-// The title's effect type is the DualSense mode for the low values (3 slope,
-// 4 vibration, 6 weapon); the high ones are its own enum and go to the modes
-// the PS5 dispatcher uses for them. 10 is a vibration strength the original
-// method still applies, so it is left alone here.
-fn trigger_mode(ty: i32) -> u8 {
-    match ty {
-        1 => 0x01,
-        3 => 0x03,
-        4 => 0x04,
-        5 => 0x05,
-        6 => 0x06,
-        7 => 0x21,  // feedback
-        8 => 0x08,
-        9 => 0x09,
-        11 => 0x0b,
-        59 => 0x25, // bow
-        68 => 0x26, // galloping
-        79 => 0x21, // feedback
-        _ => 0,
-    }
-}
-
-fn effect(ty: i32, params: [f32; 3]) -> Trigger {
-    let start = params[0];
-    let end = if params[1] > 0.0 { params[1] } else { 1.0 };
-    let strength = params[2];
-    match trigger_mode(ty) {
-        0 | 0x12 => [0u8; 11],
-        0x05 => effect_off(),
-        0x03 => slope_effect(start, end, strength),
-        0x04 | 0x26 => {
-            let freq = if params[1] > 1.0 {
-                params[1].clamp(1.0, 250.0).round() as u8
-            } else {
-                0x40
-            };
-            range_effect(0x26, start, 1.0, strength, freq)
-        }
-        0x06 | 0x25 => range_effect(0x25, start, end, strength, 0),
-        _ => range_effect(0x21, start, end, strength, 0),
     }
 }
 
@@ -490,13 +411,15 @@ unsafe extern "system" fn apply_hook(
 
 /// Reads the effect objects the title built and keeps the last one of each
 /// trigger. The list is `{ pointer, count }` at `list`.
+///
+/// Each object has its target at +8 (0 and 1 the rumble motors, which reach
+/// the pad as rumble already; 2 L2; 3 R2; 4 the light bar) and its values as
+/// bytes from +0x10. The title sends an effect when it changes, not every
+/// frame: a trigger keeps its effect until the title sends another or
+/// releases it, so nothing is cleared here between calls.
 #[cfg(windows)]
 unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
-    let empty = Triggers::default();
     if list.is_null() {
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
         return;
     }
     // SAFETY: the title passes this layout.
@@ -504,15 +427,12 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
         unsafe { std::ptr::read_unaligned(list.cast::<*const *const std::ffi::c_void>()) };
     let count = unsafe { std::ptr::read_unaligned((list as *const u8).add(8).cast::<u32>()) };
     if objects.is_null() || count == 0 || count > 64 {
-        *HOOKED
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = empty;
         return;
     }
     let in_image = |address: usize, size: usize| {
         address >= base && address.saturating_add(size) <= base.saturating_add(IMAGE_MAX)
     };
-    let mut found = empty;
+    let mut found = lock_triggers(&HOOKED);
     for index in 0..count as usize {
         // SAFETY: checked pointer array.
         let object = unsafe { std::ptr::read_unaligned(objects.add(index)) };
@@ -535,33 +455,23 @@ unsafe fn capture(base: usize, list: *const std::ffi::c_void) {
             unsafe { std::mem::transmute(getter) };
         // SAFETY: a method of this object's vtable.
         let ty = unsafe { getter(object) };
-        // SAFETY: the object has a subtype and parameters at these offsets.
-        let subtype = unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
-        let params = unsafe {
-            let p = (object as *const u8).add(0x10);
-            [
-                f32::from_bits(std::ptr::read_unaligned(p.cast::<u32>())),
-                f32::from_bits(std::ptr::read_unaligned(p.add(4).cast::<u32>())),
-                f32::from_bits(std::ptr::read_unaligned(p.add(8).cast::<u32>())),
-            ]
+        // SAFETY: the object has its target at +8 and its values from +0x10.
+        let target =
+            unsafe { std::ptr::read_unaligned((object as *const u8).add(8).cast::<u32>()) };
+        let values = unsafe {
+            std::ptr::read_unaligned((object as *const u8).add(0x10).cast::<[u8; 16]>())
         };
-        // The title's own effect types 0 and 10 are the two trigger
-        // strengths (0x10 is the same level as a byte); type 2 resets one.
-        // The other types are the adaptive effects the PS5 dispatcher names.
-        let built = match ty {
-            0 => vibration(params[0]),
-            10 => vibration(unsafe { *(object as *const u8).add(0x10) } as f32 / 255.0),
-            2 => effect_off(),
-            _ => effect(ty, params),
+        let slot = match target {
+            2 => &mut found.left,
+            3 => &mut found.right,
+            _ => continue,
         };
-        if built[0] == 0 {
+        let Some(effect) = super::ps5_trigger::decode(ty, &values) else {
             continue;
-        }
-        if subtype == 0 {
-            found.left = built;
-        } else {
-            found.right = built;
-        }
+        };
+        // A release is no effect: the pad loop sends the pad its release.
+        let bytes = super::ps5_trigger::encode(effect);
+        *slot = if bytes[0] == 0x05 { [0; 11] } else { bytes };
     }
     *HOOKED
         .lock()
@@ -1800,17 +1710,25 @@ mod tests {
     }
 
     #[test]
-    fn trigger_modes_map_the_title_effect_types() {
-        assert_eq!(effect(3, [0.0, 1.0, 0.5])[0], 0x21); // slope -> 10-zone ramp
-        assert_eq!(effect(4, [0.5, 0.0, 0.0])[0], 0x26); // vibration
-        assert_eq!(effect(6, [0.2, 0.8, 1.0])[0], 0x25); // weapon
-        assert_eq!(effect(7, [0.2, 0.8, 1.0])[0], 0x21);
-        assert_eq!(effect(59, [0.0, 0.0, 0.0])[0], 0x05); // zero strength -> off
-        assert_eq!(effect(10, [0.0; 3])[0], 0);
-        // Range-aware weapon (0.5..=1.0 -> zones 5..=9): mask 0b11_1110_0000 = 0x03E0.
-        let weapon = effect(6, [0.5, 1.0, 1.0]);
-        assert_eq!(weapon[0], 0x25);
-        assert_eq!(&weapon[1..3], &[0xE0, 0x03]);
+    fn one_trigger_effect_does_not_hide_the_other_triggers_level() {
+        let own = super::super::ps5_trigger::encode(super::super::ps5_trigger::Trigger::Weapon {
+            start: 2,
+            end: 6,
+            strength: 8,
+        });
+        let level = vibration(1.0);
+        let picked = per_trigger(
+            Triggers { left: [0; 11], right: own },
+            Triggers { left: level, right: level },
+        );
+        assert_eq!(picked.left, level);
+        assert_eq!(picked.right, own);
+    }
+
+    #[test]
+    fn tiny_trigger_levels_never_latch_resistance() {
+        assert_eq!(vibration(0.05), [0u8; 11]);
+        assert_eq!(vibration(0.0), [0u8; 11]);
     }
 
     #[test]
